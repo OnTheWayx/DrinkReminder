@@ -252,6 +252,7 @@ class HydrationReminder:
         menu = pystray.Menu(
             pystray.MenuItem('设置', self._on_tray_settings),
             pystray.MenuItem('使用说明', self._on_tray_readme),
+            pystray.MenuItem('重置位置', self._on_tray_reset_position),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem('退出', self._on_tray_quit)
         )
@@ -267,6 +268,78 @@ class HydrationReminder:
     def _on_tray_readme(self, icon=None, item=None):
         """系统托盘 - 使用说明"""
         self.root.after(0, self._open_readme)
+
+    def _debug_log(self, msg):
+        """写调试日志到配置目录，便于排查用户环境问题"""
+        try:
+            log_path = os.path.join(self.config_manager.config_dir, 'reset_debug.log')
+            with open(log_path, 'a', encoding='utf-8') as f:
+                f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+        except Exception:
+            pass
+
+    def _on_tray_reset_position(self, icon=None, item=None):
+        """系统托盘 - 重置位置"""
+        self._debug_log("托盘菜单：重置位置 被点击")
+        self.root.after(0, self._reset_position)
+
+    def _force_move_window(self, x, y):
+        """通过 Windows API 强制移动窗口（对无边框/置顶窗口比 geometry 更可靠）"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetAncestor(self.root.winfo_id(), 2) or self.root.winfo_id()
+            # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            user32.SetWindowPos(wintypes.HWND(hwnd), None, int(x), int(y), 0, 0, 0x0001 | 0x0004 | 0x0010)
+            return True
+        except Exception as e:
+            self._debug_log(f"SetWindowPos 失败: {e}")
+            return False
+
+    def _reset_position(self):
+        """将窗口重置到屏幕正中间，用于窗口跑到屏幕外找不到时"""
+        try:
+            # 如果处于隐藏状态，先退出隐藏状态，避免重置后仍只显示小方块
+            if self.hidden_mode:
+                self.exit_hidden_mode()
+
+            # 等待布局更新后获取实际窗口尺寸，保证居中准确
+            self.root.update_idletasks()
+            w = self.root.winfo_width()
+            h = self.root.winfo_height()
+            if w <= 1 or h <= 1:
+                w = self.root.winfo_reqwidth()
+                h = self.root.winfo_reqheight()
+
+            # 多显示器场景下重置到主显示器正中间（winfo_screenwidth/height 即主屏尺寸）
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            x = max(0, (sw - w) // 2)
+            y = max(0, (sh - h) // 2)
+
+            self._debug_log(
+                f"重置前 winfo=({self.root.winfo_x()},{self.root.winfo_y()}) "
+                f"尺寸=({w}x{h}) 主屏=({sw}x{sh}) "
+                f"目标=({x},{y})"
+            )
+
+            # 先用 tkinter 设置，再用 Windows API 强制移动兜底
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+            self.root.lift()
+            self.root.update_idletasks()
+            self._force_move_window(x, y)
+            self.root.update_idletasks()
+
+            self._debug_log(f"重置后 winfo=({self.root.winfo_x()},{self.root.winfo_y()})")
+
+            # 保存新位置到配置
+            self.window_x = x
+            self.window_y = y
+            self.save_config()
+        except Exception as e:
+            import traceback
+            self._debug_log(f"重置位置异常: {e}\n{traceback.format_exc()}")
 
     def _open_readme(self):
         """打开README.html使用说明"""
@@ -407,6 +480,11 @@ class HydrationReminder:
             screen_height = self.root.winfo_screenheight()
             return -screen_width, -screen_height, 2 * screen_width, 2 * screen_height
 
+    def _get_default_position(self):
+        """获取默认位置（屏幕右上角）"""
+        screen_width = self.root.winfo_screenwidth()
+        return screen_width - 150, 20
+
     def position_window(self):
         """定位窗口到上次保存的位置或默认位置"""
         screen_width = self.root.winfo_screenwidth()
@@ -426,8 +504,7 @@ class HydrationReminder:
             y = max(virtual_top, min(y, virtual_bottom - min_visible))
         else:
             # 否则设置为默认位置（屏幕右上角）
-            x = screen_width - 150
-            y = 20
+            x, y = self._get_default_position()
 
         # 记录实际使用的位置，用于 save_position 的变化检测
         self.window_x = x
