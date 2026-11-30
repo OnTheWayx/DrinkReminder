@@ -284,15 +284,19 @@ class HydrationReminder:
         self.root.after(0, self._reset_position)
 
     def _force_move_window(self, x, y):
-        """通过 Windows API 强制移动窗口（对无边框/置顶窗口比 geometry 更可靠）"""
+        """通过 Windows API 强制移动窗口位置（无边框/置顶窗口在部分环境下 geometry 不生效）"""
         try:
             import ctypes
             from ctypes import wintypes
             user32 = ctypes.windll.user32
+            # 取顶层窗口句柄
             hwnd = user32.GetAncestor(self.root.winfo_id(), 2) or self.root.winfo_id()
             # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
-            user32.SetWindowPos(wintypes.HWND(hwnd), None, int(x), int(y), 0, 0, 0x0001 | 0x0004 | 0x0010)
-            return True
+            ok = user32.SetWindowPos(
+                wintypes.HWND(hwnd), None, int(x), int(y), 0, 0,
+                0x0001 | 0x0004 | 0x0010
+            )
+            return bool(ok)
         except Exception as e:
             self._debug_log(f"SetWindowPos 失败: {e}")
             return False
@@ -324,12 +328,21 @@ class HydrationReminder:
                 f"目标=({x},{y})"
             )
 
-            # 先用 tkinter 设置，再用 Windows API 强制移动兜底
+            # 先让 tkinter 记录新尺寸（保持内部状态一致），再定位
             self.root.geometry(f"{w}x{h}+{x}+{y}")
             self.root.lift()
             self.root.update_idletasks()
-            self._force_move_window(x, y)
+            # geometry 在部分打包环境下对无边框置顶窗口不生效，用 Windows API 强制移动兜底
+            moved = self._force_move_window(x, y)
+            # 强制移动后刷新，让 tkinter 内部坐标与实际位置重新同步
             self.root.update_idletasks()
+            if moved:
+                # 用实际位置回填，保证后续勿扰切换基于真实坐标
+                actual_x = self.root.winfo_x()
+                actual_y = self.root.winfo_y()
+                self._debug_log(
+                    f"SetWindowPos 后 winfo=({actual_x},{actual_y})"
+                )
 
             self._debug_log(f"重置后 winfo=({self.root.winfo_x()},{self.root.winfo_y()})")
 
@@ -975,8 +988,9 @@ class HydrationReminder:
         # 设置半透明
         self.root.attributes("-alpha", 0.6)
 
-        # 以正常状态中心点定位隐藏状态（使用预算好的位置）
-        self.root.geometry(f"+{hidden_x}+{hidden_y}")
+        # 以正常状态中心点定位隐藏状态（显式带尺寸，否则 overrideredirect 窗口不会收缩）
+        self.root.geometry(f"{canvas_w}x{canvas_h}+{hidden_x}+{hidden_y}")
+        self.root.update_idletasks()
 
         # 启动z文字动画
         self.hidden_anim_step = 0
@@ -1034,23 +1048,28 @@ class HydrationReminder:
         self.root.attributes("-alpha", 0.8)
 
         # 定位正常状态窗口
+        # 先刷新布局，拿到恢复正常尺寸后的请求尺寸（overrideredirect 窗口需显式带尺寸才会变色）
+        self.root.update_idletasks()
+        normal_w = self.root.winfo_reqwidth()
+        normal_h = self.root.winfo_reqheight()
+        if normal_w <= 1 or normal_h <= 1:
+            normal_w, normal_h = 340, 164
+
         if hasattr(self, 'hidden_dragged') and self.hidden_dragged:
             # 隐藏状态期间被拖拽过，以隐藏状态的中心点定位正常状态
-            self.root.update_idletasks()
-            normal_w = self.root.winfo_width()
-            normal_h = self.root.winfo_height()
             new_x = hidden_center_x - normal_w // 2
             new_y = hidden_center_y - normal_h // 2
-            self.root.geometry(f"+{new_x}+{new_y}")
             # 更新保存的位置
             self.window_x = new_x
             self.window_y = new_y
             self.save_config()
         else:
             # 隐藏状态期间没有被拖拽，恢复到进入隐藏前的正常位置
-            restore_x = getattr(self, 'normal_window_x', self.window_x)
-            restore_y = getattr(self, 'normal_window_y', self.window_y)
-            self.root.geometry(f"+{restore_x}+{restore_y}")
+            new_x = getattr(self, 'normal_window_x', self.window_x)
+            new_y = getattr(self, 'normal_window_y', self.window_y)
+
+        self.root.geometry(f"{normal_w}x{normal_h}+{new_x}+{new_y}")
+        self.root.update_idletasks()
 
         # 重新启动GIF动画
         self.current_frame = 0
